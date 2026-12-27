@@ -71,10 +71,9 @@ def _to_ns_datetime(series: pd.Series) -> pd.Series:
 
 def _parse_date_series(raw_dates: pd.Series) -> pd.Series:
     cleaned = raw_dates.fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
-
-    # Start untyped so pandas never rejects unit="D" / mixed-resolution assignments
     parsed = pd.Series([pd.NaT] * len(cleaned), index=cleaned.index, dtype="object")
 
+    # 1. YYYY-MM or YYYY/MM
     ym_mask = cleaned.str.fullmatch(r"\d{4}[-/]\d{1,2}")
     if ym_mask.any():
         parsed.loc[ym_mask] = pd.to_datetime(
@@ -82,10 +81,12 @@ def _parse_date_series(raw_dates: pd.Series) -> pd.Series:
             errors="coerce",
         )
 
-    rem = parsed.isna() & cleaned.ne("")
-    if rem.any():
-        parsed.loc[rem] = pd.to_datetime(cleaned.loc[rem], format="mixed", errors="coerce")
+    # 2. ISO YYYY-MM-DD
+    iso_mask = parsed.isna() & cleaned.str.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}")
+    if iso_mask.any():
+        parsed.loc[iso_mask] = pd.to_datetime(cleaned.loc[iso_mask], format="%Y-%m-%d", errors="coerce")
 
+    # 3. Excel 5-digit serial numbers
     serial_mask = parsed.isna() & cleaned.str.fullmatch(r"\d{5}")
     if serial_mask.any():
         parsed.loc[serial_mask] = pd.to_datetime(
@@ -95,8 +96,18 @@ def _parse_date_series(raw_dates: pd.Series) -> pd.Series:
             errors="coerce",
         )
 
-    parsed_dt = _to_ns_datetime(parsed)
+    # 4. General / mixed formats (e.g. Jan-2021, 01-01-2021, 2021-01-01 00:00:00)
+    rem = parsed.isna() & cleaned.ne("")
+    if rem.any():
+        p_rem = pd.to_datetime(cleaned.loc[rem], format="mixed", errors="coerce")
+        still_na = p_rem.isna()
+        if still_na.any():
+            p_rem.loc[still_na] = pd.to_datetime(
+                cleaned.loc[rem][still_na], format="mixed", dayfirst=True, errors="coerce"
+            )
+        parsed.loc[rem] = p_rem
 
+    parsed_dt = _to_ns_datetime(parsed)
     bad_year = parsed_dt.notna() & ((parsed_dt.dt.year < 1900) | (parsed_dt.dt.year > 2100))
     if bad_year.any():
         parsed_dt = parsed_dt.where(~bad_year, pd.NaT)
@@ -105,26 +116,24 @@ def _parse_date_series(raw_dates: pd.Series) -> pd.Series:
 
 
 @st.cache_data
-def load_track_record(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig", sep=None, engine="python")
-    df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+def load_track_record(path: str):
+    raw_df = pd.read_csv(path, dtype=str, encoding="utf-8-sig", sep=None, engine="python")
+    raw_df.columns = [str(c).replace("\ufeff", "").strip() for c in raw_df.columns]
 
     date_candidates = [
-        c for c in df.columns if any(k in c.lower() for k in ["month", "date", "period"])
+        c for c in raw_df.columns if any(k in c.lower() for k in ["month", "date", "period"])
     ]
     ret_candidates = [
-        c for c in df.columns if any(k in c.lower() for k in ["return", "ret", "pnl", "perf"])
+        c for c in raw_df.columns if any(k in c.lower() for k in ["return", "ret", "pnl", "perf"])
     ]
 
-    if not date_candidates or not ret_candidates:
-        raise ValueError(
-            f"Expected date/month and return columns in {path}. Found: {list(df.columns)}"
-        )
+    date_col = date_candidates[0] if date_candidates else raw_df.columns[0]
+    ret_col = ret_candidates[0] if ret_candidates else raw_df.columns[min(1, len(raw_df.columns) - 1)]
 
-    parsed_dates = _parse_date_series(df[date_candidates[0]])
+    parsed_dates = _parse_date_series(raw_df[date_col])
 
     raw_rets = (
-        df[ret_candidates[0]]
+        raw_df[ret_col]
         .fillna("")
         .astype(str)
         .str.replace("%", "", regex=False)
@@ -134,17 +143,29 @@ def load_track_record(path: str) -> pd.DataFrame:
     )
     parsed_rets = pd.to_numeric(raw_rets, errors="coerce")
 
-    out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
-    out = out.sort_values("Month").reset_index(drop=True)
+    diag = pd.DataFrame({
+        "raw_date": raw_df[date_col],
+        "parsed_date": parsed_dates,
+        "raw_return": raw_df[ret_col],
+        "parsed_return": parsed_rets,
+    })
 
-    # Normalize all rows to month-start timestamps in ns resolution
+    out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
     out["Month"] = _to_ns_datetime(out["Month"].dt.strftime("%Y-%m-01"))
-    out = out.dropna().drop_duplicates(subset=["Month"], keep="last").reset_index(drop=True)
+    out = out.sort_values("Month").reset_index(drop=True)
 
     if not out.empty and out["Return"].abs().max() > 1.0:
         out["Return"] = out["Return"] / 100.0
 
-    return out
+    health = {
+        "raw_rows": len(raw_df),
+        "valid_rows": len(out),
+        "dropped_rows": int(diag["parsed_date"].isna().sum() + diag["parsed_return"].isna().sum()),
+        "duplicate_months": int(out["Month"].duplicated().sum()),
+        "columns": list(raw_df.columns),
+        "sample_dropped": diag[diag["parsed_date"].isna() | diag["parsed_return"].isna()].head(10),
+    }
+    return out, health
 
 
 st.markdown("##### QUANTIFY INDIA • ARN-243977")
@@ -316,14 +337,26 @@ with tab2:
     )
 
     try:
-        perf_df = load_track_record(RETURNS_FILE)
+        perf_df, health = load_track_record(RETURNS_FILE)
     except Exception as exc:
         st.error(f"Could not load `{RETURNS_FILE}` from the repository: {exc}")
         st.stop()
 
+    with st.expander("CSV Load Diagnostics"):
+        st.write(
+            {
+                "columns": health["columns"],
+                "raw_rows": health["raw_rows"],
+                "valid_rows": health["valid_rows"],
+                "dropped_rows": health["dropped_rows"],
+                "duplicate_months": health["duplicate_months"],
+            }
+        )
+        if not health["sample_dropped"].empty:
+            st.dataframe(health["sample_dropped"], use_container_width=True, hide_index=True)
+
     if perf_df.empty:
         st.error(f"`{RETURNS_FILE}` loaded with 0 valid rows.")
-        st.write("Preview of raw file:", pd.read_csv(RETURNS_FILE, dtype=str).head(5))
         st.stop()
 
     perf_df["Equity"] = (1.0 + perf_df["Return"]).cumprod()
