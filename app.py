@@ -59,10 +59,42 @@ Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
 """
 
 
+def _parse_date_series(raw_dates: pd.Series) -> pd.Series:
+    cleaned = raw_dates.fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
+
+    # Handle YYYY-MM or YYYY/MM explicitly first
+    ym_mask = cleaned.str.fullmatch(r"\d{4}[-/]\d{1,2}")
+    parsed = pd.Series(pd.NaT, index=cleaned.index, dtype="datetime64[ns]")
+    if ym_mask.any():
+        parsed.loc[ym_mask] = pd.to_datetime(
+            cleaned.loc[ym_mask].str.replace("/", "-", regex=False) + "-01",
+            errors="coerce",
+        )
+
+    # Handle Mon-YY / Mon YYYY / Month YYYY (e.g., Jan-21, Jan 2021)
+    rem = parsed.isna() & cleaned.ne("")
+    if rem.any():
+        parsed.loc[rem] = pd.to_datetime(cleaned.loc[rem], format="mixed", errors="coerce")
+
+    # Handle Excel 5-digit serial numbers
+    serial_mask = parsed.isna() & cleaned.str.fullmatch(r"\d{5}")
+    if serial_mask.any():
+        parsed.loc[serial_mask] = pd.to_datetime(
+            cleaned.loc[serial_mask].astype(int), unit="D", origin="1899-12-30", errors="coerce"
+        )
+
+    # Reject corrupted years (such as 0001)
+    bad_year = parsed.notna() & ((parsed.dt.year < 1900) | (parsed.dt.year > 2100))
+    if bad_year.any():
+        parsed.loc[bad_year] = pd.NaT
+
+    return parsed
+
+
 @st.cache_data
 def load_track_record(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path, dtype=str)
-    df.columns = [str(c).strip() for c in df.columns]
+    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig", sep=None, engine="python")
+    df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
 
     date_candidates = [
         c for c in df.columns if any(k in c.lower() for k in ["month", "date", "period"])
@@ -76,7 +108,8 @@ def load_track_record(path: str) -> pd.DataFrame:
             f"Expected date/month and return columns in {path}. Found: {list(df.columns)}"
         )
 
-    raw_dates = df[date_candidates[0]].fillna("").astype(str).str.strip()
+    parsed_dates = _parse_date_series(df[date_candidates[0]])
+
     raw_rets = (
         df[ret_candidates[0]]
         .fillna("")
@@ -86,40 +119,17 @@ def load_track_record(path: str) -> pd.DataFrame:
         .str.replace("₹", "", regex=False)
         .str.strip()
     )
-
-    # 1) Try standard ISO / unambiguous parsing first (no dayfirst flip)
-    parsed_dates = pd.to_datetime(raw_dates, format="mixed", errors="coerce")
-
-    # 2) Handle Excel serial numbers (e.g., 44197) or YYYY-MM
-    serial_mask = parsed_dates.isna() & raw_dates.str.fullmatch(r"\d{5}")
-    if serial_mask.any():
-        parsed_dates.loc[serial_mask] = pd.to_datetime(
-            raw_dates.loc[serial_mask].astype(int), unit="D", origin="1899-12-30"
-        )
-
-    ym_mask = parsed_dates.isna() & raw_dates.str.fullmatch(r"\d{4}[-/]\d{1,2}")
-    if ym_mask.any():
-        parsed_dates.loc[ym_mask] = pd.to_datetime(
-            raw_dates.loc[ym_mask].str.replace("/", "-", regex=False) + "-01",
-            errors="coerce",
-        )
-
-    # 3) Last resort for slash dates like 01/04/2021 if still NaT
-    still_na = parsed_dates.isna() & raw_dates.ne("")
-    if still_na.any():
-        parsed_dates.loc[still_na] = pd.to_datetime(
-            raw_dates.loc[still_na], format="mixed", dayfirst=True, errors="coerce"
-        )
-
     parsed_rets = pd.to_numeric(raw_rets, errors="coerce")
 
     out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
     out = out.sort_values("Month").reset_index(drop=True)
 
-    # Normalize to month-start so mixed day stamps align cleanly on charts
-    out["Month"] = out["Month"].dt.to_period("M").dt.to_timestamp()
+    # Normalize all rows to month-start timestamps
+    out["Month"] = pd.to_datetime(
+        out["Month"].dt.strftime("%Y-%m-01"), format="%Y-%m-%d", errors="coerce"
+    )
+    out = out.dropna().drop_duplicates(subset=["Month"], keep="last").reset_index(drop=True)
 
-    # Convert percentage values (e.g., 3.29) to decimals (0.0329) if needed
     if not out.empty and out["Return"].abs().max() > 1.0:
         out["Return"] = out["Return"] / 100.0
 
@@ -342,10 +352,12 @@ with tab2:
             unsafe_allow_html=True,
         )
 
+    x_dates = perf_df["Month"].dt.strftime("%Y-%m-%d")
+
     fig_eq = go.Figure()
     fig_eq.add_trace(
         go.Scatter(
-            x=perf_df["Month"],
+            x=x_dates,
             y=perf_df["Equity"],
             mode="lines",
             name="Indexed Growth (1.0 = Start)",
@@ -358,13 +370,14 @@ with tab2:
         plot_bgcolor="#121212",
         height=340,
         yaxis_title="Growth Multiple",
+        xaxis=dict(type="date", tickformat="%b %Y"),
     )
     st.plotly_chart(fig_eq, use_container_width=True)
 
     fig_dd = go.Figure()
     fig_dd.add_trace(
         go.Scatter(
-            x=perf_df["Month"],
+            x=x_dates,
             y=perf_df["Drawdown_Pct"],
             fill="tozeroy",
             name="Drawdown %",
@@ -377,6 +390,7 @@ with tab2:
         plot_bgcolor="#121212",
         height=240,
         yaxis_title="Drawdown (%)",
+        xaxis=dict(type="date", tickformat="%b %Y"),
     )
     st.plotly_chart(fig_dd, use_container_width=True)
 
