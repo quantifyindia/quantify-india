@@ -41,13 +41,73 @@ Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
 """
 
 
+def _parse_dates_explicit(raw_dates: pd.Series) -> pd.Series:
+    cleaned = raw_dates.fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
+    out = pd.Series([pd.NaT] * len(cleaned), index=cleaned.index, dtype="object")
+
+    # 1. Indian/day-first dash dates (e.g., 01-01-2021, 01-11-2026)
+    m_dmy_dash = cleaned.str.fullmatch(r"\d{1,2}-\d{1,2}-\d{4}")
+    if m_dmy_dash.any():
+        out.loc[m_dmy_dash] = pd.to_datetime(
+            cleaned.loc[m_dmy_dash], format="%d-%m-%Y", errors="coerce"
+        )
+
+    # 2. ISO dates (e.g., 2021-01-01)
+    m_iso = out.isna() & cleaned.str.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}")
+    if m_iso.any():
+        out.loc[m_iso] = pd.to_datetime(cleaned.loc[m_iso], format="%Y-%m-%d", errors="coerce")
+
+    # 3. Year-month (e.g., 2021-01 or 2021/01)
+    m_ym = out.isna() & cleaned.str.fullmatch(r"\d{4}[-/]\d{1,2}")
+    if m_ym.any():
+        out.loc[m_ym] = pd.to_datetime(
+            cleaned.loc[m_ym].str.replace("/", "-", regex=False) + "-01", errors="coerce"
+        )
+
+    # 4. Excel 5-digit serial numbers
+    m_ser = out.isna() & cleaned.str.fullmatch(r"\d{5}")
+    if m_ser.any():
+        out.loc[m_ser] = pd.to_datetime(
+            cleaned.loc[m_ser].astype(int), unit="D", origin="1899-12-30", errors="coerce"
+        )
+
+    # 5. Fallback for remaining non-empty date strings
+    m_rem = out.isna() & cleaned.ne("")
+    if m_rem.any():
+        out.loc[m_rem] = pd.to_datetime(cleaned.loc[m_rem], format="mixed", errors="coerce")
+
+    dt = pd.to_datetime(out, errors="coerce")
+    bad = dt.notna() & ((dt.dt.year < 1990) | (dt.dt.year > 2050))
+    if bad.any():
+        dt = dt.where(~bad, pd.NaT)
+    return dt
+
+
 @st.cache_data
 def load_returns_csv(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig", sep=None, engine="python")
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        raw_lines = f.readlines()
+
+    header_idx = 0
+    for i, line in enumerate(raw_lines[:15]):
+        low = line.lower()
+        if any(k in low for k in ["month", "date", "period"]) and any(
+            k in low for k in ["return", "ret", "pnl", "perf", "%"]
+        ):
+            header_idx = i
+            break
+
+    df = pd.read_csv(
+        path,
+        dtype=str,
+        encoding="utf-8-sig",
+        sep=None,
+        engine="python",
+        skiprows=header_idx,
+    )
     df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
     df = df.dropna(how="all")
 
-    # Grab first 2 columns if header names don't match keywords
     date_candidates = [
         c for c in df.columns if any(k in c.lower() for k in ["month", "date", "period"])
     ]
@@ -57,25 +117,25 @@ def load_returns_csv(path: str) -> pd.DataFrame:
     date_col = date_candidates[0] if date_candidates else df.columns[0]
     ret_col = ret_candidates[0] if ret_candidates else df.columns[min(1, len(df.columns) - 1)]
 
-    raw_dates = df[date_col].fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
-    raw_rets = (
-        df[ret_col]
-        .fillna("")
-        .astype(str)
-        .str.replace("%", "", regex=False)
+    parsed_dates = _parse_dates_explicit(df[date_col])
+
+    raw_rets = df[ret_col].fillna("").astype(str).str.strip()
+    has_pct = raw_rets.str.contains("%", regex=False)
+    cleaned_rets = (
+        raw_rets.str.replace("%", "", regex=False)
         .str.replace(",", "", regex=False)
         .str.replace("₹", "", regex=False)
         .str.strip()
     )
-
-    parsed_rets = pd.to_numeric(raw_rets, errors="coerce")
-    parsed_dates = pd.to_datetime(raw_dates, format="mixed", errors="coerce")
+    parsed_rets = pd.to_numeric(cleaned_rets, errors="coerce")
+    parsed_rets = np.where(has_pct, parsed_rets / 100.0, parsed_rets)
 
     out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
-    out = out.sort_values("Month").reset_index(drop=True)
+    out["Month"] = pd.to_datetime(out["Month"].dt.strftime("%Y-%m-01"), format="%Y-%m-%d")
+    out = out.sort_values("Month").drop_duplicates(subset=["Month"], keep="last").reset_index(drop=True)
 
-    # Convert percentage values (e.g. 3.29) to decimals (0.0329) if needed
-    if not out.empty and out["Return"].abs().max() > 1.0:
+    # If unlabelled decimals were entered as whole percentages (e.g., 3.29 instead of 0.0329)
+    if not out.empty and (not has_pct.any()) and out["Return"].abs().max() > 1.0:
         out["Return"] = out["Return"] / 100.0
 
     return out
@@ -252,6 +312,10 @@ with tab2:
     cagr = (cum_mult ** (12.0 / n_m) - 1.0) * 100.0
     max_dd = float(perf_df["Drawdown_Pct"].min())
     vol_ann = float(perf_df["Return"].std(ddof=1) * np.sqrt(12.0) * 100.0)
+
+    start_lbl = perf_df["Month"].min().strftime("%b %Y")
+    end_lbl = perf_df["Month"].max().strftime("%b %Y")
+    st.caption(f"Loaded **{n_m} monthly observations** ({start_lbl} – {end_lbl}) from `{RETURNS_FILE}`.")
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:
