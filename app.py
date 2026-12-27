@@ -25,24 +25,6 @@ st.markdown(
         }
         .label { font-size: 12px; color: #AAAAAA; text-transform: uppercase; }
         .val { font-size: 26px; font-weight: 700; color: #FFFFFF; }
-        .cta {
-            background-color: #1E1E1E;
-            border: 1px solid #FF6600;
-            border-radius: 8px;
-            padding: 18px;
-            text-align: center;
-            margin-top: 20px;
-        }
-        .cta a {
-            display: inline-block;
-            background-color: #FF6600;
-            color: #121212 !important;
-            font-weight: 700;
-            padding: 10px 22px;
-            border-radius: 6px;
-            text-decoration: none;
-            margin-top: 8px;
-        }
     </style>
     """,
     unsafe_allow_html=True,
@@ -59,81 +41,25 @@ Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
 """
 
 
-def _parse_dates_safe(raw_dates: pd.Series) -> pd.Series:
-    cleaned = raw_dates.fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
-    out = pd.Series([pd.NaT] * len(cleaned), index=cleaned.index, dtype="object")
-
-    # 1. YYYY-MM or YYYY/MM
-    m_ym = cleaned.str.fullmatch(r"\d{4}[-/]\d{1,2}")
-    if m_ym.any():
-        out.loc[m_ym] = pd.to_datetime(
-            cleaned.loc[m_ym].str.replace("/", "-", regex=False) + "-01", errors="coerce"
-        )
-
-    # 2. Excel 5-digit serial numbers
-    m_ser = out.isna() & cleaned.str.fullmatch(r"\d{5}")
-    if m_ser.any():
-        out.loc[m_ser] = pd.to_datetime(
-            cleaned.loc[m_ser].astype(int), unit="D", origin="1899-12-30", errors="coerce"
-        )
-
-    # 3. Standard formats (ISO, Jan-21, Jan 2021, 01/01/2021, etc.)
-    m_rem = out.isna() & cleaned.ne("")
-    if m_rem.any():
-        p1 = pd.to_datetime(cleaned.loc[m_rem], format="mixed", errors="coerce")
-        p_na = p1.isna()
-        if p_na.any():
-            p1.loc[p_na] = pd.to_datetime(
-                cleaned.loc[m_rem][p_na], format="mixed", dayfirst=True, errors="coerce"
-            )
-        out.loc[m_rem] = p1
-
-    dt = pd.to_datetime(out, errors="coerce")
-    bad = dt.notna() & ((dt.dt.year < 1990) | (dt.dt.year > 2050))
-    if bad.any():
-        dt = dt.where(~bad, pd.NaT)
-    return dt
-
-
 @st.cache_data
-def load_track_record(path: str):
-    # Read raw text first so we can auto-skip blank/title rows above headers
-    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
-        raw_lines = f.readlines()
+def load_returns_csv(path: str) -> pd.DataFrame:
+    df = pd.read_csv(path, dtype=str, encoding="utf-8-sig", sep=None, engine="python")
+    df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+    df = df.dropna(how="all")
 
-    header_idx = 0
-    for i, line in enumerate(raw_lines[:15]):
-        low = line.lower()
-        if any(k in low for k in ["month", "date", "period"]) and any(
-            k in low for k in ["return", "ret", "pnl", "perf", "%"]
-        ):
-            header_idx = i
-            break
-
-    raw_df = pd.read_csv(
-        path,
-        dtype=str,
-        encoding="utf-8-sig",
-        sep=None,
-        engine="python",
-        skiprows=header_idx,
-    )
-    raw_df.columns = [str(c).replace("\ufeff", "").strip() for c in raw_df.columns]
-    raw_df = raw_df.dropna(how="all")
-
+    # Grab first 2 columns if header names don't match keywords
     date_candidates = [
-        c for c in raw_df.columns if any(k in c.lower() for k in ["month", "date", "period"])
+        c for c in df.columns if any(k in c.lower() for k in ["month", "date", "period"])
     ]
     ret_candidates = [
-        c for c in raw_df.columns if any(k in c.lower() for k in ["return", "ret", "pnl", "perf"])
+        c for c in df.columns if any(k in c.lower() for k in ["return", "ret", "pnl", "perf"])
     ]
+    date_col = date_candidates[0] if date_candidates else df.columns[0]
+    ret_col = ret_candidates[0] if ret_candidates else df.columns[min(1, len(df.columns) - 1)]
 
-    date_col = date_candidates[0] if date_candidates else raw_df.columns[0]
-    ret_col = ret_candidates[0] if ret_candidates else raw_df.columns[min(1, len(raw_df.columns) - 1)]
-
-    parsed_dates = _parse_dates_safe(raw_df[date_col])
+    raw_dates = df[date_col].fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
     raw_rets = (
-        raw_df[ret_col]
+        df[ret_col]
         .fillna("")
         .astype(str)
         .str.replace("%", "", regex=False)
@@ -141,26 +67,18 @@ def load_track_record(path: str):
         .str.replace("₹", "", regex=False)
         .str.strip()
     )
+
     parsed_rets = pd.to_numeric(raw_rets, errors="coerce")
+    parsed_dates = pd.to_datetime(raw_dates, format="mixed", errors="coerce")
 
     out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
     out = out.sort_values("Month").reset_index(drop=True)
 
-    # Normalize to YYYY-MM-01 strings for safe cross-version plotting
-    out["MonthStr"] = out["Month"].dt.strftime("%Y-%m-01")
-    out["Year"] = out["Month"].dt.year
-
+    # Convert percentage values (e.g. 3.29) to decimals (0.0329) if needed
     if not out.empty and out["Return"].abs().max() > 1.0:
         out["Return"] = out["Return"] / 100.0
 
-    health = {
-        "header_row_detected": header_idx,
-        "columns": list(raw_df.columns),
-        "raw_rows": len(raw_df),
-        "valid_rows": len(out),
-        "first_10_raw_lines": [l.rstrip("\r\n") for l in raw_lines[:10]],
-    }
-    return out, health
+    return out
 
 
 st.markdown("##### QUANTIFY INDIA • ARN-243977")
@@ -175,10 +93,9 @@ with st.sidebar:
     st.markdown("---")
     st.caption("Keep uploaded CSVs free of personal/client identifiers when using a public app.")
 
-tab1, tab2, tab3 = st.tabs([
+tab1, tab2 = st.tabs([
     "1. Portfolio Diagnostics (CSV)",
     "2. Track Record (2021–2026)",
-    "3. Jan 3 Live Session",
 ])
 
 with tab1:
@@ -314,49 +231,27 @@ with tab1:
     st.subheader("Diagnostic Table")
     st.dataframe(df_h, use_container_width=True, hide_index=True)
 
-    st.markdown(
-        f"""
-        <div class="cta">
-            <h3 style="margin:0;">Concentration Index (HHI): {hhi:.0f} • Stress Loss on ₹{corpus:,.0f}: ₹{corpus * stress_dd / 100:,.0f}</h3>
-            <p style="color:#CCCCCC;">Want to walk through rule-based asset allocation &amp; momentum mechanics live? (Historical data &gt;30d lag)</p>
-            <a href="https://topmate.io/quantifyindia/2469665" target="_blank">Jan 3 Session Details (₹999 • 25 Seats)</a>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
 with tab2:
-    gate_code = st.text_input(
-        "Optional Access Note / Code (for private deck sharing outside public repos)",
-        type="password",
-    )
-
     try:
-        perf_df, health = load_track_record(RETURNS_FILE)
+        perf_df = load_returns_csv(RETURNS_FILE)
     except Exception as exc:
-        st.error(f"Could not load `{RETURNS_FILE}` from the repository: {exc}")
+        st.error(f"Could not read `{RETURNS_FILE}`: {exc}")
         st.stop()
 
     if perf_df.empty:
         st.error(f"`{RETURNS_FILE}` loaded with 0 valid rows.")
-        st.write("**Debug Info (paste this if it still fails):**")
-        st.json(health)
         st.stop()
 
     perf_df["Equity"] = (1.0 + perf_df["Return"]).cumprod()
     perf_df["Drawdown_Pct"] = (perf_df["Equity"] / perf_df["Equity"].cummax() - 1.0) * 100.0
+    perf_df["Return_Pct"] = perf_df["Return"] * 100.0
+    x_dates = perf_df["Month"].dt.strftime("%Y-%m-%d")
 
     n_m = len(perf_df)
     cum_mult = float(perf_df["Equity"].iloc[-1])
     cagr = (cum_mult ** (12.0 / n_m) - 1.0) * 100.0
     max_dd = float(perf_df["Drawdown_Pct"].min())
     vol_ann = float(perf_df["Return"].std(ddof=1) * np.sqrt(12.0) * 100.0)
-
-    start_lbl = perf_df["Month"].min().strftime("%b %Y")
-    end_lbl = perf_df["Month"].max().strftime("%b %Y")
-    st.caption(
-        f"Loaded **{n_m} monthly observations** from **{start_lbl}** to **{end_lbl}** via `{RETURNS_FILE}`."
-    )
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:
@@ -380,46 +275,51 @@ with tab2:
             unsafe_allow_html=True,
         )
 
-    fig_eq = go.Figure()
-    fig_eq.add_trace(
-        go.Scatter(
-            x=perf_df["MonthStr"],
-            y=perf_df["Equity"],
-            mode="lines",
-            name="Indexed Growth (1.0 = Start)",
-            line=dict(color="#FF6600", width=2.8),
-        )
+    st.subheader("Monthly Returns (%)")
+    bar_colors = ["#FF6600" if r >= 0 else "#666666" for r in perf_df["Return_Pct"]]
+    fig_m = go.Figure(
+        data=[
+            go.Bar(
+                x=x_dates,
+                y=perf_df["Return_Pct"],
+                marker_color=bar_colors,
+                name="Monthly Return (%)",
+            )
+        ]
+    )
+    fig_m.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#121212",
+        plot_bgcolor="#121212",
+        height=320,
+        yaxis_title="Return (%)",
+        xaxis=dict(type="date", tickformat="%b %Y"),
+    )
+    st.plotly_chart(fig_m, use_container_width=True)
+
+    st.subheader("Cumulative Growth Multiple (1.0 = Start)")
+    fig_eq = go.Figure(
+        data=[
+            go.Scatter(
+                x=x_dates,
+                y=perf_df["Equity"],
+                mode="lines",
+                line=dict(color="#FF6600", width=2.8),
+                name="Indexed Growth",
+            )
+        ]
     )
     fig_eq.update_layout(
         template="plotly_dark",
         paper_bgcolor="#121212",
         plot_bgcolor="#121212",
-        height=340,
+        height=300,
         yaxis_title="Growth Multiple",
         xaxis=dict(type="date", tickformat="%b %Y"),
     )
     st.plotly_chart(fig_eq, use_container_width=True)
 
-    fig_dd = go.Figure()
-    fig_dd.add_trace(
-        go.Scatter(
-            x=perf_df["MonthStr"],
-            y=perf_df["Drawdown_Pct"],
-            fill="tozeroy",
-            name="Drawdown %",
-            line=dict(color="#FF6600", width=1.5),
-        )
-    )
-    fig_dd.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#121212",
-        plot_bgcolor="#121212",
-        height=240,
-        yaxis_title="Drawdown (%)",
-        xaxis=dict(type="date", tickformat="%b %Y"),
-    )
-    st.plotly_chart(fig_dd, use_container_width=True)
-
+    perf_df["Year"] = perf_df["Month"].dt.year
     annual_tbl = (
         perf_df.groupby("Year")["Return"]
         .apply(lambda s: round(((1.0 + s).prod() - 1.0) * 100.0, 2))
@@ -427,35 +327,6 @@ with tab2:
     )
     st.subheader("Annual Compounded Returns (%)")
     st.dataframe(annual_tbl, use_container_width=True, hide_index=True)
-
-    if gate_code:
-        st.info(
-            "Access code entered. Keep confidential HNI/family-office decks outside public GitHub repositories and share via controlled links."
-        )
-
-with tab3:
-    st.subheader("Live Momentum & Portfolio Diagnostics Workshop")
-    st.markdown(
-        """
-        - **Date & Time:** Sunday, January 3, 2027 • 10:00–11:00 AM IST (Google Meet via Topmate)
-        - **Format:** Interactive 60-minute walkthrough (capped at 25 seats • ₹999)
-        - **Agenda:**
-          - Mutual fund basics & India landscape (overlap, concentration, scale)
-          - Rule-based asset allocation & drawdown recovery math
-          - Momentum stock selection mechanics (historical, >30-day lag only)
-          - How custom diagnostic workflows & MFD distribution (ARN-243977) differ
-        """
-    )
-    st.markdown(
-        """
-        <div class="cta">
-            <h3 style="margin:0;">Reserve a Seat for Jan 3</h3>
-            <p style="color:#CCCCCC;">Educational session only; no live stock calls or guaranteed returns.</p>
-            <a href="https://topmate.io/quantifyindia/2469665" target="_blank">Open Topmate Registration</a>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
 
 st.markdown("---")
 st.caption(
