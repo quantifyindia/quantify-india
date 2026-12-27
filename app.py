@@ -61,31 +61,63 @@ Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
 
 @st.cache_data
 def load_track_record(path: str) -> pd.DataFrame:
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, dtype=str)
     df.columns = [str(c).strip() for c in df.columns]
 
-    date_candidates = [c for c in df.columns if "month" in c.lower() or "date" in c.lower()]
-    ret_candidates = [c for c in df.columns if "return" in c.lower() or "ret" in c.lower()]
+    date_candidates = [
+        c for c in df.columns if any(k in c.lower() for k in ["month", "date", "period"])
+    ]
+    ret_candidates = [
+        c for c in df.columns if any(k in c.lower() for k in ["return", "ret", "pnl", "perf"])
+    ]
 
     if not date_candidates or not ret_candidates:
         raise ValueError(
             f"Expected date/month and return columns in {path}. Found: {list(df.columns)}"
         )
 
-    raw_dates = df[date_candidates[0]].astype(str).str.strip()
-    parsed_dates = pd.to_datetime(raw_dates, format="mixed", dayfirst=True, errors="coerce")
-
+    raw_dates = df[date_candidates[0]].fillna("").astype(str).str.strip()
     raw_rets = (
         df[ret_candidates[0]]
+        .fillna("")
         .astype(str)
         .str.replace("%", "", regex=False)
         .str.replace(",", "", regex=False)
+        .str.replace("₹", "", regex=False)
         .str.strip()
     )
+
+    # 1) Try standard ISO / unambiguous parsing first (no dayfirst flip)
+    parsed_dates = pd.to_datetime(raw_dates, format="mixed", errors="coerce")
+
+    # 2) Handle Excel serial numbers (e.g., 44197) or YYYY-MM
+    serial_mask = parsed_dates.isna() & raw_dates.str.fullmatch(r"\d{5}")
+    if serial_mask.any():
+        parsed_dates.loc[serial_mask] = pd.to_datetime(
+            raw_dates.loc[serial_mask].astype(int), unit="D", origin="1899-12-30"
+        )
+
+    ym_mask = parsed_dates.isna() & raw_dates.str.fullmatch(r"\d{4}[-/]\d{1,2}")
+    if ym_mask.any():
+        parsed_dates.loc[ym_mask] = pd.to_datetime(
+            raw_dates.loc[ym_mask].str.replace("/", "-", regex=False) + "-01",
+            errors="coerce",
+        )
+
+    # 3) Last resort for slash dates like 01/04/2021 if still NaT
+    still_na = parsed_dates.isna() & raw_dates.ne("")
+    if still_na.any():
+        parsed_dates.loc[still_na] = pd.to_datetime(
+            raw_dates.loc[still_na], format="mixed", dayfirst=True, errors="coerce"
+        )
+
     parsed_rets = pd.to_numeric(raw_rets, errors="coerce")
 
     out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
     out = out.sort_values("Month").reset_index(drop=True)
+
+    # Normalize to month-start so mixed day stamps align cleanly on charts
+    out["Month"] = out["Month"].dt.to_period("M").dt.to_timestamp()
 
     # Convert percentage values (e.g., 3.29) to decimals (0.0329) if needed
     if not out.empty and out["Return"].abs().max() > 1.0:
@@ -270,6 +302,7 @@ with tab2:
 
     if perf_df.empty:
         st.error(f"`{RETURNS_FILE}` loaded with 0 valid rows.")
+        st.write("Preview of raw file:", pd.read_csv(RETURNS_FILE, dtype=str).head(5))
         st.stop()
 
     perf_df["Equity"] = (1.0 + perf_df["Return"]).cumprod()
@@ -283,7 +316,9 @@ with tab2:
 
     start_lbl = perf_df["Month"].min().strftime("%b %Y")
     end_lbl = perf_df["Month"].max().strftime("%b %Y")
-    st.caption(f"Loaded **{n_m} monthly observations** from **{start_lbl}** to **{end_lbl}** via `{RETURNS_FILE}`.")
+    st.caption(
+        f"Loaded **{n_m} monthly observations** from **{start_lbl}** to **{end_lbl}** via `{RETURNS_FILE}`."
+    )
 
     k1, k2, k3, k4 = st.columns(4)
     with k1:
