@@ -17,7 +17,6 @@ st.markdown(
     """
     <style>
         .stApp { background-color: #121212; color: #F5F5F5; }
-        /* Hide the sidebar and its collapse toggle completely */
         [data-testid="stSidebar"], [data-testid="collapsedControl"] { display: none !important; }
         h1, h2, h3 { color: #FF6600 !important; }
         .card {
@@ -40,6 +39,7 @@ try:
         render_asset_allocation,
         render_education_model,
         render_mf_distribution,
+        render_momentum_guide,
         render_momentum_returns,
     )
 except ImportError as exc:
@@ -49,7 +49,6 @@ except ImportError as exc:
 ASSET_ALLOC_FILE = "Asset Allocation.csv"
 RETURNS_FILE = "Private Access Returns.csv"
 
-# Fixed reference assumptions (no moving sliders)
 DEFAULT_CORPUS = 5_000_000.0
 DEFAULT_STRESS_DD = 35.0
 DEFAULT_RECOVERY_CAGR = 14.0
@@ -61,9 +60,10 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab1, tab2 = st.tabs([
+tab1, tab2, tab3 = st.tabs([
     "Asset Allocation",
     "Services & Track Record",
+    "Momentum Guide & Results",
 ])
 
 with tab1:
@@ -80,6 +80,9 @@ with tab2:
     render_momentum_returns(RETURNS_FILE)
     st.divider()
     render_education_model()
+
+with tab3:
+    render_momentum_guide()
 
 st.markdown("---")
 st.caption(
