@@ -6,16 +6,7 @@ import streamlit as st
 
 ASSET_ALLOC_FILE = "Asset Allocation.csv"
 
-SAMPLE_ALLOC_CSV = """Instrument,Allocation,Pre-tax return
-Cash,2%,3.00%
-Liquid funds/FDs,22%,5.50%
-Gold funds,9%,10.00%
-Retirement,11%,7.00%
-House,3%,0.00%
-Mutual funds,16%,12.00%
-Equity,37%,20.00%
-,,
-Instrument,% invested,Pre-tax return
+SAMPLE_ALLOC_CSV = """Instrument,% invested,Pre-tax return
 Cash,3%,0.03
 Liquid funds/FDs,28%,0.055
 Gold funds,7%,0.1
@@ -24,9 +15,9 @@ Equity,37%,0.2
 Total,100%,
 """
 
-DEFENSIVE_KEYS = ("cash", "liquid", "fd", "debt", "arbitrage", "retirement", "ppf", "epf", "bond")
+EXCLUDED_KEYS = ("house", "real estate", "property", "land", "retirement", "ppf", "epf", "nps")
+DEFENSIVE_KEYS = ("cash", "liquid", "fd", "debt", "arbitrage", "bond")
 GROWTH_KEYS = ("equity", "mutual", "mf", "stock", "sif", "aif", "pms")
-ILLIQUID_KEYS = ("house", "real estate", "property", "land")
 
 
 def _clean_pct_series(s: pd.Series) -> pd.Series:
@@ -38,33 +29,34 @@ def _clean_pct_series(s: pd.Series) -> pd.Series:
         .str.strip(),
         errors="coerce",
     )
-    # Normalize mixed formats: "20%" -> 0.20, "0.2" -> 0.20, "20" -> 0.20
     out = np.where(has_pct, nums / 100.0, np.where(nums > 1.0, nums / 100.0, nums))
     return pd.Series(out, index=s.index, dtype="float64")
 
 
+def _is_liquid_asset(name: str) -> bool:
+    low = str(name).lower()
+    return not any(k in low for k in EXCLUDED_KEYS)
+
+
 def _bucket_instrument(name: str) -> str:
     low = str(name).lower()
-    if any(k in low for k in ILLIQUID_KEYS):
-        return "Illiquid / Real Asset"
     if any(k in low for k in GROWTH_KEYS):
         return "Growth (Equity / MF)"
     if "gold" in low:
         return "Hedge (Gold)"
     if any(k in low for k in DEFENSIVE_KEYS):
-        return "Defensive (Cash / Liquid / Ret.)"
-    return "Other"
+        return "Defensive (Cash / Liquid / FD)"
+    return "Other Liquid"
 
 
 @st.cache_data
-def parse_allocation_tables(raw_text: str) -> dict[str, pd.DataFrame]:
+def parse_liquid_allocation(raw_text: str) -> pd.DataFrame:
     lines = [ln.strip() for ln in raw_text.splitlines()]
     blocks: list[list[str]] = []
     cur: list[str] = []
 
     for ln in lines:
-        stripped_commas = ln.replace(",", "").strip()
-        if not stripped_commas:
+        if not ln.replace(",", "").strip():
             if cur:
                 blocks.append(cur)
                 cur = []
@@ -73,48 +65,52 @@ def parse_allocation_tables(raw_text: str) -> dict[str, pd.DataFrame]:
     if cur:
         blocks.append(cur)
 
-    tables: dict[str, pd.DataFrame] = {}
-    labels = ["Current Allocation (Full Mix)", "Investable Sleeve (Liquid Mix)"]
+    # Prefer a block whose header already describes the investable/liquid sleeve;
+    # otherwise fall back to the first block and filter out excluded rows.
+    chosen_blk = blocks[0] if blocks else []
+    for blk in blocks:
+        if blk and "% invested" in blk[0].lower():
+            chosen_blk = blk
+            break
 
-    for idx, blk in enumerate(blocks):
-        df = pd.read_csv(io.StringIO("\n".join(blk)), dtype=str)
-        df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
-        if len(df.columns) < 2:
-            continue
+    if not chosen_blk:
+        return pd.DataFrame()
 
-        inst_col = df.columns[0]
-        alloc_col = df.columns[1]
-        ret_col = df.columns[2] if len(df.columns) >= 3 else None
+    df = pd.read_csv(io.StringIO("\n".join(chosen_blk)), dtype=str)
+    df.columns = [str(c).replace("\ufeff", "").strip() for c in df.columns]
+    if len(df.columns) < 2:
+        return pd.DataFrame()
 
-        inst = df[inst_col].fillna("").astype(str).str.strip()
-        mask_valid = inst.ne("") & ~inst.str.lower().isin(["total", "subtotal", "instrument"])
-        df = df[mask_valid].copy()
-        if df.empty:
-            continue
+    inst_col = df.columns[0]
+    alloc_col = df.columns[1]
+    ret_col = df.columns[2] if len(df.columns) >= 3 else None
 
-        alloc = _clean_pct_series(df[alloc_col])
-        ret = _clean_pct_series(df[ret_col]) if ret_col else pd.Series(0.0, index=df.index)
+    inst = df[inst_col].fillna("").astype(str).str.strip()
+    mask_valid = (
+        inst.ne("")
+        & ~inst.str.lower().isin(["total", "subtotal", "instrument"])
+        & inst.map(_is_liquid_asset)
+    )
+    df = df[mask_valid].copy()
+    if df.empty:
+        return pd.DataFrame()
 
-        clean_df = pd.DataFrame(
-            {
-                "Instrument": df[inst_col].str.strip(),
-                "Bucket": df[inst_col].str.strip().map(_bucket_instrument),
-                "Allocation": alloc,
-                "Pre_Tax_Return": ret,
-            }
-        ).dropna(subset=["Allocation"])
-        clean_df["Pre_Tax_Return"] = clean_df["Pre_Tax_Return"].fillna(0.0)
+    alloc = _clean_pct_series(df[alloc_col])
+    ret = _clean_pct_series(df[ret_col]) if ret_col else pd.Series(0.0, index=df.index)
 
-        total_a = float(clean_df["Allocation"].sum())
-        if total_a > 0:
-            clean_df["Weight"] = clean_df["Allocation"] / total_a
-        else:
-            clean_df["Weight"] = 0.0
+    clean_df = pd.DataFrame(
+        {
+            "Instrument": df[inst_col].str.strip(),
+            "Bucket": df[inst_col].str.strip().map(_bucket_instrument),
+            "Allocation": alloc,
+            "Pre_Tax_Return": ret,
+        }
+    ).dropna(subset=["Allocation"])
+    clean_df["Pre_Tax_Return"] = clean_df["Pre_Tax_Return"].fillna(0.0)
 
-        label = labels[idx] if idx < len(labels) else f"Allocation Table {idx + 1}"
-        tables[label] = clean_df.reset_index(drop=True)
-
-    return tables
+    total_a = float(clean_df["Allocation"].sum())
+    clean_df["Weight"] = clean_df["Allocation"] / total_a if total_a > 0 else 0.0
+    return clean_df.reset_index(drop=True)
 
 
 def render_asset_allocation(
@@ -123,9 +119,9 @@ def render_asset_allocation(
     recovery_cagr: float = 14.0,
     default_path: str = ASSET_ALLOC_FILE,
 ) -> None:
-    st.subheader("1. Asset Allocation Diagnostics")
+    st.subheader("Liquid Asset Allocation Overview")
     st.caption(
-        "Evaluates portfolio risk across cash, liquid/FD sleeves, gold, retirement, real assets, and equity—before fund selection."
+        "Portfolio mix and pre-tax return assumptions across liquid asset classes only (excluding real estate and retirement accounts)."
     )
 
     col_u, col_d = st.columns([3, 1])
@@ -153,31 +149,22 @@ def render_asset_allocation(
             source_lbl = default_path
         except FileNotFoundError:
             raw_text = SAMPLE_ALLOC_CSV
-            source_lbl = "Built-in sample (Asset Allocation.csv not found)"
+            source_lbl = "Built-in liquid allocation sample"
 
-    tables = parse_allocation_tables(raw_text)
-    if not tables:
-        st.error(f"Could not parse allocation tables from `{source_lbl}`.")
+    df = parse_liquid_allocation(raw_text)
+    if df.empty:
+        st.error(f"Could not parse liquid asset classes from `{source_lbl}`.")
         return
 
-    table_names = list(tables.keys())
-    selected_name = st.radio(
-        "Allocation View",
-        options=table_names,
-        horizontal=True,
-        key="alloc_view_radio",
-    )
-    df = tables[selected_name].copy()
-
-    alloc_sum_pct = float(df["Allocation"].sum() * 100.0)
     weighted_ret_pct = float((df["Weight"] * df["Pre_Tax_Return"]).sum() * 100.0)
     growth_pct = float(df.loc[df["Bucket"] == "Growth (Equity / MF)", "Weight"].sum() * 100.0)
     defensive_pct = float(
-        df.loc[df["Bucket"].isin(["Defensive (Cash / Liquid / Ret.)", "Hedge (Gold)"]), "Weight"].sum()
+        df.loc[
+            df["Bucket"].isin(["Defensive (Cash / Liquid / FD)", "Hedge (Gold)"]), "Weight"
+        ].sum()
         * 100.0
     )
 
-    # Stress-test growth sleeve against the sidebar drawdown slider
     growth_stress_loss_inr = corpus * (growth_pct / 100.0) * (stress_dd / 100.0)
     req_gain_pct = (1.0 / (1.0 - stress_dd / 100.0) - 1.0) * 100.0
     yrs_recovery = np.log(1.0 + req_gain_pct / 100.0) / np.log(1.0 + recovery_cagr / 100.0)
@@ -200,16 +187,13 @@ def render_asset_allocation(
         )
     with c4:
         st.markdown(
-            f'<div class="card"><div class="label">Growth Stress Loss</div><div class="val">₹{growth_stress_loss_inr:,.0f}</div></div>',
+            f'<div class="card"><div class="label">Growth Downside Impact</div><div class="val">₹{growth_stress_loss_inr:,.0f}</div></div>',
             unsafe_allow_html=True,
         )
 
-    if abs(alloc_sum_pct - 100.0) > 1.0:
-        st.warning(f"`{selected_name}` sums to {alloc_sum_pct:.1f}% (weights normalized to 100% for diagnostics).")
-
     left, right = st.columns([1.25, 1])
     with left:
-        st.markdown("#### Allocation (%) vs. Pre-Tax Return (%)")
+        st.markdown("#### Liquid Allocation (%) vs. Pre-Tax Return (%)")
         fig_bar = go.Figure()
         fig_bar.add_trace(
             go.Bar(
@@ -265,9 +249,9 @@ def render_asset_allocation(
             "Weighted Contribution (%)": (df["Weight"] * df["Pre_Tax_Return"] * 100.0).round(2),
         }
     )
-    st.markdown("#### Allocation & Return Breakdown")
+    st.markdown("#### Liquid Allocation & Return Breakdown")
     st.dataframe(display_df, use_container_width=True, hide_index=True)
 
     st.caption(
-        f"Source: `{source_lbl}` • Growth-sleeve drawdown recovery reference at {stress_dd}% stress / {recovery_cagr}% p.a.: ~{yrs_recovery:.1f} yrs."
+        f"Source: `{source_lbl}` • Growth-sleeve drawdown recovery reference at {stress_dd:.0f}% downside / {recovery_cagr:.0f}% p.a.: ~{yrs_recovery:.1f} yrs."
     )
