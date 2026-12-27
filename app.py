@@ -275,4 +275,116 @@ with tab2:
     perf_df["Equity"] = (1.0 + perf_df["Return"]).cumprod()
     perf_df["Drawdown_Pct"] = (perf_df["Equity"] / perf_df["Equity"].cummax() - 1.0) * 100.0
 
-    n_m = len(perf
+    n_m = len(perf_df)
+    cum_mult = float(perf_df["Equity"].iloc[-1])
+    cagr = (cum_mult ** (12.0 / n_m) - 1.0) * 100.0
+    max_dd = float(perf_df["Drawdown_Pct"].min())
+    vol_ann = float(perf_df["Return"].std(ddof=1) * np.sqrt(12.0) * 100.0)
+
+    start_lbl = perf_df["Month"].min().strftime("%b %Y")
+    end_lbl = perf_df["Month"].max().strftime("%b %Y")
+    st.caption(f"Loaded **{n_m} monthly observations** from **{start_lbl}** to **{end_lbl}** via `{RETURNS_FILE}`.")
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.markdown(
+            f'<div class="card"><div class="label">Cumulative Multiple</div><div class="val">{cum_mult:.2f}x</div></div>',
+            unsafe_allow_html=True,
+        )
+    with k2:
+        st.markdown(
+            f'<div class="card"><div class="label">Annualized (CAGR)</div><div class="val">{cagr:.1f}%</div></div>',
+            unsafe_allow_html=True,
+        )
+    with k3:
+        st.markdown(
+            f'<div class="card"><div class="label">Max Drawdown</div><div class="val">{max_dd:.1f}%</div></div>',
+            unsafe_allow_html=True,
+        )
+    with k4:
+        st.markdown(
+            f'<div class="card"><div class="label">Ann. Volatility</div><div class="val">{vol_ann:.1f}%</div></div>',
+            unsafe_allow_html=True,
+        )
+
+    fig_eq = go.Figure()
+    fig_eq.add_trace(
+        go.Scatter(
+            x=perf_df["Month"],
+            y=perf_df["Equity"],
+            mode="lines",
+            name="Indexed Growth (1.0 = Start)",
+            line=dict(color="#FF6600", width=2.8),
+        )
+    )
+    fig_eq.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#121212",
+        plot_bgcolor="#121212",
+        height=340,
+        yaxis_title="Growth Multiple",
+    )
+    st.plotly_chart(fig_eq, use_container_width=True)
+
+    fig_dd = go.Figure()
+    fig_dd.add_trace(
+        go.Scatter(
+            x=perf_df["Month"],
+            y=perf_df["Drawdown_Pct"],
+            fill="tozeroy",
+            name="Drawdown %",
+            line=dict(color="#FF6600", width=1.5),
+        )
+    )
+    fig_dd.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="#121212",
+        plot_bgcolor="#121212",
+        height=240,
+        yaxis_title="Drawdown (%)",
+    )
+    st.plotly_chart(fig_dd, use_container_width=True)
+
+    perf_df["Year"] = perf_df["Month"].dt.year
+    annual_tbl = (
+        perf_df.groupby("Year")["Return"]
+        .apply(lambda s: round(((1.0 + s).prod() - 1.0) * 100.0, 2))
+        .reset_index(name="Annual_Return_Pct")
+    )
+    st.subheader("Annual Compounded Returns (%)")
+    st.dataframe(annual_tbl, use_container_width=True, hide_index=True)
+
+    if gate_code:
+        st.info(
+            "Access code entered. Keep confidential HNI/family-office decks outside public GitHub repositories and share via controlled links."
+        )
+
+with tab3:
+    st.subheader("Live Momentum & Portfolio Diagnostics Workshop")
+    st.markdown(
+        """
+        - **Date & Time:** Sunday, January 3, 2027 • 10:00–11:00 AM IST (Google Meet via Topmate)
+        - **Format:** Interactive 60-minute walkthrough (capped at 25 seats • ₹999)
+        - **Agenda:**
+          - Mutual fund basics & India landscape (overlap, concentration, scale)
+          - Rule-based asset allocation & drawdown recovery math
+          - Momentum stock selection mechanics (historical, >30-day lag only)
+          - How custom diagnostic workflows & MFD distribution (ARN-243977) differ
+        """
+    )
+    st.markdown(
+        """
+        <div class="cta">
+            <h3 style="margin:0;">Reserve a Seat for Jan 3</h3>
+            <p style="color:#CCCCCC;">Educational session only; no live stock calls or guaranteed returns.</p>
+            <a href="https://topmate.io/quantifyindia/2469665" target="_blank">Open Topmate Registration</a>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+st.markdown("---")
+st.caption(
+    "Quantify India | AMFI-registered Mutual Fund Distributor (ARN-243977). "
+    "Historical percentage series for educational illustration only; not investment advice or a guarantee of future returns."
+)
