@@ -10,13 +10,15 @@ st.set_page_config(
     page_title="Quantify India | Asset Allocation & Systematic Investing",
     page_icon="📊",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
 st.markdown(
     """
     <style>
         .stApp { background-color: #121212; color: #F5F5F5; }
-        [data-testid="stSidebar"] { background-color: #1A1A1A; border-right: 1px solid #2A2A2A; }
+        /* Hide the sidebar and its collapse toggle completely */
+        [data-testid="stSidebar"], [data-testid="collapsedControl"] { display: none !important; }
         h1, h2, h3 { color: #FF6600 !important; }
         .card {
             background-color: #1E1E1E;
@@ -47,20 +49,17 @@ except ImportError as exc:
 ASSET_ALLOC_FILE = "Asset Allocation.csv"
 RETURNS_FILE = "Private Access Returns.csv"
 
+# Fixed reference assumptions (no moving sliders)
+DEFAULT_CORPUS = 5_000_000.0
+DEFAULT_STRESS_DD = 35.0
+DEFAULT_RECOVERY_CAGR = 14.0
+
 st.markdown("##### AMFI-REGISTERED MUTUAL FUND DISTRIBUTOR • ARN-243977")
 st.title("Quantify India")
 st.markdown(
     '<div class="subtitle">Asset Allocation, Rule-Based Momentum &amp; Investor Education</div>',
     unsafe_allow_html=True,
 )
-
-with st.sidebar:
-    st.header("Portfolio Assumptions")
-    corpus = st.number_input("Portfolio Size (₹)", min_value=100_000, value=5_000_000, step=100_000)
-    stress_dd = st.slider("Downside Scenario (%)", 10, 70, 35, 5)
-    recovery_cagr = st.slider("Recovery Rate (% p.a.)", 8, 25, 14, 1)
-    st.markdown("---")
-    st.caption("Contact: quantifyindia@gmail.com")
 
 tab1, tab2 = st.tabs([
     "Asset Allocation",
@@ -69,9 +68,9 @@ tab1, tab2 = st.tabs([
 
 with tab1:
     render_asset_allocation(
-        corpus=float(corpus),
-        stress_dd=float(stress_dd),
-        recovery_cagr=float(recovery_cagr),
+        corpus=DEFAULT_CORPUS,
+        stress_dd=DEFAULT_STRESS_DD,
+        recovery_cagr=DEFAULT_RECOVERY_CAGR,
         default_path=ASSET_ALLOC_FILE,
     )
 
@@ -85,5 +84,5 @@ with tab2:
 st.markdown("---")
 st.caption(
     "Quantify India | AMFI-registered Mutual Fund Distributor (ARN-243977). "
-    "All historical data is shown in percentage terms with a >30-day lag for educational illustration only and does not constitute investment advice or a guarantee of future returns."
+    "Contact: quantifyindia@gmail.com | All historical data is shown in percentage terms with a >30-day lag for educational illustration only and does not constitute investment advice or a guarantee of future returns."
 )
