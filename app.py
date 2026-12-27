@@ -59,36 +59,49 @@ Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
 """
 
 
+def _to_ns_datetime(series: pd.Series) -> pd.Series:
+    dt = pd.to_datetime(series, errors="coerce")
+    if hasattr(dt, "dt"):
+        try:
+            dt = dt.dt.as_unit("ns")
+        except Exception:
+            dt = dt.astype("datetime64[ns]", errors="ignore")
+    return dt
+
+
 def _parse_date_series(raw_dates: pd.Series) -> pd.Series:
     cleaned = raw_dates.fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
 
-    # Handle YYYY-MM or YYYY/MM explicitly first
+    # Start untyped so pandas never rejects unit="D" / mixed-resolution assignments
+    parsed = pd.Series([pd.NaT] * len(cleaned), index=cleaned.index, dtype="object")
+
     ym_mask = cleaned.str.fullmatch(r"\d{4}[-/]\d{1,2}")
-    parsed = pd.Series(pd.NaT, index=cleaned.index, dtype="datetime64[ns]")
     if ym_mask.any():
         parsed.loc[ym_mask] = pd.to_datetime(
             cleaned.loc[ym_mask].str.replace("/", "-", regex=False) + "-01",
             errors="coerce",
         )
 
-    # Handle Mon-YY / Mon YYYY / Month YYYY (e.g., Jan-21, Jan 2021)
     rem = parsed.isna() & cleaned.ne("")
     if rem.any():
         parsed.loc[rem] = pd.to_datetime(cleaned.loc[rem], format="mixed", errors="coerce")
 
-    # Handle Excel 5-digit serial numbers
     serial_mask = parsed.isna() & cleaned.str.fullmatch(r"\d{5}")
     if serial_mask.any():
         parsed.loc[serial_mask] = pd.to_datetime(
-            cleaned.loc[serial_mask].astype(int), unit="D", origin="1899-12-30", errors="coerce"
+            cleaned.loc[serial_mask].astype(int),
+            unit="D",
+            origin="1899-12-30",
+            errors="coerce",
         )
 
-    # Reject corrupted years (such as 0001)
-    bad_year = parsed.notna() & ((parsed.dt.year < 1900) | (parsed.dt.year > 2100))
-    if bad_year.any():
-        parsed.loc[bad_year] = pd.NaT
+    parsed_dt = _to_ns_datetime(parsed)
 
-    return parsed
+    bad_year = parsed_dt.notna() & ((parsed_dt.dt.year < 1900) | (parsed_dt.dt.year > 2100))
+    if bad_year.any():
+        parsed_dt = parsed_dt.where(~bad_year, pd.NaT)
+
+    return parsed_dt
 
 
 @st.cache_data
@@ -124,10 +137,8 @@ def load_track_record(path: str) -> pd.DataFrame:
     out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
     out = out.sort_values("Month").reset_index(drop=True)
 
-    # Normalize all rows to month-start timestamps
-    out["Month"] = pd.to_datetime(
-        out["Month"].dt.strftime("%Y-%m-01"), format="%Y-%m-%d", errors="coerce"
-    )
+    # Normalize all rows to month-start timestamps in ns resolution
+    out["Month"] = _to_ns_datetime(out["Month"].dt.strftime("%Y-%m-01"))
     out = out.dropna().drop_duplicates(subset=["Month"], keep="last").reset_index(drop=True)
 
     if not out.empty and out["Return"].abs().max() > 1.0:
