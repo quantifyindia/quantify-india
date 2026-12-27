@@ -62,7 +62,7 @@ Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
 @st.cache_data
 def load_track_record(path: str) -> pd.DataFrame:
     df = pd.read_csv(path)
-    df.columns = [c.strip() for c in df.columns]
+    df.columns = [str(c).strip() for c in df.columns]
 
     date_candidates = [c for c in df.columns if "month" in c.lower() or "date" in c.lower()]
     ret_candidates = [c for c in df.columns if "return" in c.lower() or "ret" in c.lower()]
@@ -72,13 +72,19 @@ def load_track_record(path: str) -> pd.DataFrame:
             f"Expected date/month and return columns in {path}. Found: {list(df.columns)}"
         )
 
-    out = pd.DataFrame(
-        {
-            "Month": pd.to_datetime(df[date_candidates[0]], errors="coerce"),
-            "Return": pd.to_numeric(df[ret_candidates[0]], errors="coerce"),
-        }
-    ).dropna()
+    raw_dates = df[date_candidates[0]].astype(str).str.strip()
+    parsed_dates = pd.to_datetime(raw_dates, format="mixed", dayfirst=True, errors="coerce")
 
+    raw_rets = (
+        df[ret_candidates[0]]
+        .astype(str)
+        .str.replace("%", "", regex=False)
+        .str.replace(",", "", regex=False)
+        .str.strip()
+    )
+    parsed_rets = pd.to_numeric(raw_rets, errors="coerce")
+
+    out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
     out = out.sort_values("Month").reset_index(drop=True)
 
     # Convert percentage values (e.g., 3.29) to decimals (0.0329) if needed
@@ -100,7 +106,11 @@ with st.sidebar:
     st.markdown("---")
     st.caption("Keep uploaded CSVs free of personal/client identifiers when using a public app.")
 
-tab1, tab2 = st.tabs(["1. Portfolio Diagnostics (CSV)", "2. Track Record (2021–2026)"])
+tab1, tab2, tab3 = st.tabs([
+    "1. Portfolio Diagnostics (CSV)",
+    "2. Track Record (2021–2026)",
+    "3. Jan 3 Live Session",
+])
 
 with tab1:
     col_u, col_d = st.columns([3, 1])
@@ -121,8 +131,8 @@ with tab1:
 
     rename_map = {}
     for c in df_h.columns:
-        lc = c.strip().lower()
-        if ("alloc" in lc or "weight" in lc or ("pct" in lc and "overlap" not in lc)):
+        lc = str(c).strip().lower()
+        if "alloc" in lc or "weight" in lc or ("pct" in lc and "overlap" not in lc):
             rename_map[c] = "Allocation_Pct"
         elif "overlap" in lc:
             rename_map[c] = "Est_Nifty50_Overlap_Pct"
@@ -265,92 +275,4 @@ with tab2:
     perf_df["Equity"] = (1.0 + perf_df["Return"]).cumprod()
     perf_df["Drawdown_Pct"] = (perf_df["Equity"] / perf_df["Equity"].cummax() - 1.0) * 100.0
 
-    n_m = len(perf_df)
-    cum_mult = float(perf_df["Equity"].iloc[-1])
-    cagr = (cum_mult ** (12.0 / n_m) - 1.0) * 100.0
-    max_dd = float(perf_df["Drawdown_Pct"].min())
-    vol_ann = float(perf_df["Return"].std(ddof=1) * np.sqrt(12.0) * 100.0)
-
-    start_lbl = perf_df["Month"].min().strftime("%b %Y")
-    end_lbl = perf_df["Month"].max().strftime("%b %Y")
-    st.caption(f"Loaded **{n_m} monthly observations** from **{start_lbl}** to **{end_lbl}** via `{RETURNS_FILE}`.")
-
-    k1, k2, k3, k4 = st.columns(4)
-    with k1:
-        st.markdown(
-            f'<div class="card"><div class="label">Cumulative Multiple</div><div class="val">{cum_mult:.2f}x</div></div>',
-            unsafe_allow_html=True,
-        )
-    with k2:
-        st.markdown(
-            f'<div class="card"><div class="label">Annualized (CAGR)</div><div class="val">{cagr:.1f}%</div></div>',
-            unsafe_allow_html=True,
-        )
-    with k3:
-        st.markdown(
-            f'<div class="card"><div class="label">Max Drawdown</div><div class="val">{max_dd:.1f}%</div></div>',
-            unsafe_allow_html=True,
-        )
-    with k4:
-        st.markdown(
-            f'<div class="card"><div class="label">Ann. Volatility</div><div class="val">{vol_ann:.1f}%</div></div>',
-            unsafe_allow_html=True,
-        )
-
-    fig_eq = go.Figure()
-    fig_eq.add_trace(
-        go.Scatter(
-            x=perf_df["Month"],
-            y=perf_df["Equity"],
-            mode="lines",
-            name="Indexed Growth (1.0 = Start)",
-            line=dict(color="#FF6600", width=2.8),
-        )
-    )
-    fig_eq.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#121212",
-        plot_bgcolor="#121212",
-        height=340,
-        yaxis_title="Growth Multiple",
-    )
-    st.plotly_chart(fig_eq, use_container_width=True)
-
-    fig_dd = go.Figure()
-    fig_dd.add_trace(
-        go.Scatter(
-            x=perf_df["Month"],
-            y=perf_df["Drawdown_Pct"],
-            fill="tozeroy",
-            name="Drawdown %",
-            line=dict(color="#FF6600", width=1.5),
-        )
-    )
-    fig_dd.update_layout(
-        template="plotly_dark",
-        paper_bgcolor="#121212",
-        plot_bgcolor="#121212",
-        height=240,
-        yaxis_title="Drawdown (%)",
-    )
-    st.plotly_chart(fig_dd, use_container_width=True)
-
-    perf_df["Year"] = perf_df["Month"].dt.year
-    annual_tbl = (
-        perf_df.groupby("Year")["Return"]
-        .apply(lambda s: round(((1.0 + s).prod() - 1.0) * 100.0, 2))
-        .reset_index(name="Annual_Return_Pct")
-    )
-    st.subheader("Annual Compounded Returns (%)")
-    st.dataframe(annual_tbl, use_container_width=True, hide_index=True)
-
-    if gate_code:
-        st.info(
-            "Access code entered. Keep confidential HNI/family-office decks outside public GitHub repositories and share via controlled links."
-        )
-
-st.markdown("---")
-st.caption(
-    "Quantify India | AMFI-registered Mutual Fund Distributor (ARN-243977). "
-    "Historical percentage series for educational illustration only; not investment advice or a guarantee of future returns."
-)
+    n_m = len(perf
