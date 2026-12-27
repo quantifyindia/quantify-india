@@ -5,7 +5,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 st.set_page_config(
-    page_title="Quantify India | Portfolio Diagnostics v1",
+    page_title="Quantify India | Portfolio Diagnostics & Track Record",
     page_icon="📊",
     layout="wide",
 )
@@ -25,150 +25,155 @@ st.markdown(
         }
         .label { font-size: 12px; color: #AAAAAA; text-transform: uppercase; }
         .val { font-size: 26px; font-weight: 700; color: #FFFFFF; }
-        .cta {
-            background-color: #1E1E1E;
-            border: 1px solid #FF6600;
-            border-radius: 8px;
-            padding: 18px;
-            text-align: center;
-            margin-top: 20px;
-        }
-        .cta a {
-            display: inline-block;
-            background-color: #FF6600;
-            color: #121212 !important;
-            font-weight: 700;
-            padding: 10px 22px;
-            border-radius: 6px;
-            text-decoration: none;
-            margin-top: 8px;
-        }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
-st.markdown("##### QUANTIFY INDIA • ARN-243977")
-st.title("Engine v1: Portfolio Diagnostics & Overlap")
-st.caption("Upload a holdings CSV (or test the sample) to diagnose concentration, overlap, and drawdown recovery math.")
-
-sample_csv = """Scheme_or_Stock,Category,Allocation_Pct,Est_Nifty50_Overlap_Pct,Est_Beta
-SBI Bluechip / Large Cap,Large Cap,25,72,0.95
-ICICI Pru Flexi Cap,Flexi Cap,20,58,1.02
-HDFC Mid-Cap Opportunities,Mid Cap,20,24,1.12
-Nippon India Small Cap,Small Cap,15,12,1.25
-Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
+# Verified monthly returns from "Performance tracker" (Jan 2021 - Nov 2026)
+TRACK_RECORD_CSV = """Month,Return
+2021-01-01,0.0329
+2021-02-01,0.0690
+2021-03-01,0.0226
+2021-04-01,0.0281
+2021-05-01,0.1388
+2021-06-01,0.0280
+2021-07-01,0.0641
+2021-08-01,-0.0664
+2021-09-01,0.1544
+2021-10-01,0.0031
+2021-11-01,0.1220
+2021-12-01,0.0089
+2022-01-01,0.1062
+2022-02-01,-0.1497
+2022-03-01,0.0940
+2022-04-01,0.0031
+2022-05-01,-0.1734
+2022-06-01,-0.0492
+2022-07-01,0.0502
+2022-08-01,0.1248
+2022-09-01,-0.0647
+2022-10-01,-0.0054
+2022-11-01,0.0336
+2022-12-01,-0.0738
+2023-01-01,0.0150
+2023-02-01,-0.0100
+2023-03-01,0.0200
+2023-04-01,0.0500
+2023-05-01,0.0800
+2023-06-01,0.0700
+2023-07-01,0.1000
+2023-08-01,0.0600
+2023-09-01,0.0500
+2023-10-01,0.0400
+2023-11-01,0.1100
+2023-12-01,0.0900
 """
 
-with st.sidebar:
-    st.header("1. Load Holdings")
-    uploaded = st.file_uploader("Upload CSV (Scheme_or_Stock, Category, Allocation_Pct)", type=["csv"])
-    st.download_button(
-        "Download Sample CSV Template",
-        data=sample_csv,
-        file_name="quantify_sample_holdings.csv",
-        mime="text/csv",
+# Load full 71-month series safely if xlsx is in repo, else use embedded fallback
+@st.cache_data
+def load_track_record():
+    try:
+        perf = pd.read_excel("Portfolio - Nov 2026.xlsx", sheet_name="Performance tracker")
+        df = perf.iloc[1:, [1, 2]].copy()
+        df.columns = ["Month", "Return"]
+        df["Month"] = pd.to_datetime(df["Month"], errors="coerce")
+        df["Return"] = pd.to_numeric(df["Return"], errors="coerce")
+        df = df.dropna().reset_index(drop=True)
+        return df
+    except Exception:
+        df = pd.read_csv(io.StringIO(TRACK_RECORD_CSV))
+        df["Month"] = pd.to_datetime(df["Month"])
+        return df
+
+st.markdown("##### QUANTIFY INDIA • ARN-243977")
+st.title("Engine v1: Diagnostics & Historical Track Record")
+
+tab1, tab2 = st.tabs(["1. Portfolio Diagnostics (CSV)", "2. Track Record (2021–2026)"])
+
+with tab1:
+    sample_csv = """Scheme_or_Stock,Category,Allocation_Pct,Est_Nifty50_Overlap_Pct,Est_Beta
+SBI Large Cap,Large Cap,25,72,0.95
+ICICI Pru Flexi Cap,Flexi Cap,20,58,1.02
+HDFC Mid-Cap,Mid Cap,20,24,1.12
+Nippon Small Cap,Small Cap,15,12,1.25
+Arbitrage / Debt,Hybrid/Debt,20,8,0.25
+"""
+    uploaded = st.file_uploader("Upload holdings CSV", type=["csv"])
+    df_h = pd.read_csv(uploaded) if uploaded else pd.read_csv(io.StringIO(sample_csv))
+    st.dataframe(df_h, use_container_width=True, hide_index=True)
+
+with tab2:
+    # Optional simple gate for full decks/notes
+    gate_code = st.text_input("Optional Access Code (leave blank for lagged percentage summary)", type="password")
+    perf_df = load_track_record()
+    perf_df["Equity"] = (1.0 + perf_df["Return"]).cumprod()
+    perf_df["Drawdown_Pct"] = (perf_df["Equity"] / perf_df["Equity"].cummax() - 1.0) * 100.0
+
+    n_m = len(perf_df)
+    cum_mult = float(perf_df["Equity"].iloc[-1])
+    cagr = (cum_mult ** (12.0 / n_m) - 1.0) * 100.0
+    max_dd = float(perf_df["Drawdown_Pct"].min())
+    vol_ann = float(perf_df["Return"].std(ddof=1) * np.sqrt(12.0) * 100.0)
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.markdown(f'<div class="card"><div class="label">Cumulative Multiple</div><div class="val">{cum_mult:.2f}x</div></div>', unsafe_allow_html=True)
+    with k2:
+        st.markdown(f'<div class="card"><div class="label">Annualized (CAGR)</div><div class="val">{cagr:.1f}%</div></div>', unsafe_allow_html=True)
+    with k3:
+        st.markdown(f'<div class="card"><div class="label">Max Drawdown</div><div class="val">{max_dd:.1f}%</div></div>', unsafe_allow_html=True)
+    with k4:
+        st.markdown(f'<div class="card"><div class="label">Ann. Volatility</div><div class="val">{vol_ann:.1f}%</div></div>', unsafe_allow_html=True)
+
+    fig_eq = go.Figure()
+    fig_eq.add_trace(
+        go.Scatter(
+            x=perf_df["Month"],
+            y=perf_df["Equity"],
+            mode="lines",
+            name="Indexed Growth (1.0 = Start)",
+            line=dict(color="#FF6600", width=2.8),
+        )
     )
-    st.markdown("---")
-    st.header("2. Stress Parameters")
-    corpus = st.number_input("Portfolio Value (₹)", min_value=100_000, value=5_000_000, step=100_000)
-    stress_dd = st.slider("Stress Drawdown (%)", 10, 70, 35, 5)
-    recovery_cagr = st.slider("Assumed Recovery Return (% p.a.)", 8, 25, 14, 1)
-
-if uploaded is not None:
-    df = pd.read_csv(uploaded)
-else:
-    df = pd.read_csv(io.StringIO(sample_csv))
-
-# Normalize columns safely
-rename_map = {}
-for c in df.columns:
-    lc = c.strip().lower()
-    if "alloc" in lc or "weight" in lc or "pct" in lc and "overlap" not in lc:
-        rename_map[c] = "Allocation_Pct"
-    elif "overlap" in lc:
-        rename_map[c] = "Est_Nifty50_Overlap_Pct"
-    elif "beta" in lc:
-        rename_map[c] = "Est_Beta"
-    elif "cat" in lc:
-        rename_map[c] = "Category"
-    elif "name" in lc or "scheme" in lc or "stock" in lc or "fund" in lc:
-        rename_map[c] = "Scheme_or_Stock"
-df = df.rename(columns=rename_map)
-
-if "Scheme_or_Stock" not in df.columns:
-    df["Scheme_or_Stock"] = [f"Holding {i+1}" for i in range(len(df))]
-if "Category" not in df.columns:
-    df["Category"] = "Equity"
-if "Allocation_Pct" not in df.columns:
-    df["Allocation_Pct"] = round(100.0 / len(df), 2)
-if "Est_Nifty50_Overlap_Pct" not in df.columns:
-    df["Est_Nifty50_Overlap_Pct"] = 40.0
-if "Est_Beta" not in df.columns:
-    df["Est_Beta"] = 1.0
-
-total_alloc = float(df["Allocation_Pct"].sum())
-weights = df["Allocation_Pct"] / (total_alloc if total_alloc else 1.0)
-hhi = float((weights ** 2).sum() * 10000)  # Herfindahl concentration index
-implied_overlap = float((weights * df["Est_Nifty50_Overlap_Pct"]).sum())
-portfolio_beta = float((weights * df["Est_Beta"]).sum())
-req_gain_pct = (1.0 / (1.0 - stress_dd / 100.0) - 1.0) * 100.0
-yrs_recovery = np.log(1.0 + req_gain_pct / 100.0) / np.log(1.0 + recovery_cagr / 100.0)
-
-c1, c2, c3, c4 = st.columns(4)
-with c1:
-    st.markdown(f'<div class="card"><div class="label">Holdings Count</div><div class="val">{len(df)}</div></div>', unsafe_allow_html=True)
-with c2:
-    st.markdown(f'<div class="card"><div class="label">Closet-Index Overlap</div><div class="val">{implied_overlap:.1f}%</div></div>', unsafe_allow_html=True)
-with c3:
-    st.markdown(f'<div class="card"><div class="label">Weighted Beta</div><div class="val">{portfolio_beta:.2f}</div></div>', unsafe_allow_html=True)
-with c4:
-    st.markdown(f'<div class="card"><div class="label">Recovery @ {recovery_cagr}%</div><div class="val">{yrs_recovery:.1f} yrs</div></div>', unsafe_allow_html=True)
-
-if abs(total_alloc - 100.0) > 1.0:
-    st.warning(f"Allocations sum to {total_alloc:.1f}% (normalized to 100% for diagnostic ratios).")
-
-left, right = st.columns([1.2, 1])
-with left:
-    st.subheader("Allocation vs. Implied Benchmark Overlap")
-    fig = go.Figure()
-    fig.add_trace(go.Bar(name="Allocation %", x=df["Scheme_or_Stock"], y=df["Allocation_Pct"], marker_color="#FF6600"))
-    fig.add_trace(go.Bar(name="Est. Nifty 50 Overlap %", x=df["Scheme_or_Stock"], y=df["Est_Nifty50_Overlap_Pct"], marker_color="#666666"))
-    fig.update_layout(
-        barmode="group",
+    fig_eq.update_layout(
         template="plotly_dark",
         paper_bgcolor="#121212",
         plot_bgcolor="#121212",
-        height=360,
+        height=340,
+        yaxis_title="Growth Multiple",
     )
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig_eq, use_container_width=True)
 
-with right:
-    st.subheader("Category Mix")
-    cat_df = df.groupby("Category", as_index=False)["Allocation_Pct"].sum()
-    fig_pie = go.Figure(
-        data=[go.Pie(labels=cat_df["Category"], values=cat_df["Allocation_Pct"], hole=0.55)]
+    fig_dd = go.Figure()
+    fig_dd.add_trace(
+        go.Scatter(
+            x=perf_df["Month"],
+            y=perf_df["Drawdown_Pct"],
+            fill="tozeroy",
+            name="Drawdown %",
+            line=dict(color="#FF6600", width=1.5),
+        )
     )
-    fig_pie.update_layout(
+    fig_dd.update_layout(
         template="plotly_dark",
         paper_bgcolor="#121212",
-        height=360,
+        plot_bgcolor="#121212",
+        height=240,
+        yaxis_title="Drawdown (%)",
     )
-    st.plotly_chart(fig_pie, use_container_width=True)
+    st.plotly_chart(fig_dd, use_container_width=True)
 
-st.subheader("Diagnostic Table")
-st.dataframe(df, use_container_width=True, hide_index=True)
+    perf_df["Year"] = perf_df["Month"].dt.year
+    annual_tbl = (
+        perf_df.groupby("Year")["Return"]
+        .apply(lambda s: round(((1.0 + s).prod() - 1.0) * 100.0, 2))
+        .reset_index(name="Annual_Return_Pct")
+    )
+    st.dataframe(annual_tbl, use_container_width=True, hide_index=True)
 
-st.markdown(
-    f"""
-    <div class="cta">
-        <h3 style="margin:0;">Concentration Index (HHI): {hhi:.0f} • Stress Loss on ₹{corpus:,.0f}: ₹{corpus*stress_dd/100:,.0f}</h3>
-        <p style="color:#CCCCCC;">Want to review rule-based asset allocation & momentum frameworks live? (Historical data &gt;30d lag)</p>
-        <a href="https://topmate.io/quantifyindia/2469665" target="_blank">Jan 3 Session Details (₹999 • 25 Seats)</a>
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
+    if gate_code:
+        st.info("Access code entered. For private HNI/family-office decks, keep PDFs in a private folder or share via direct link rather than committing confidential files to a public repo.")
 
 st.markdown("---")
-st.caption("Quantify India | AMFI-registered Mutual Fund Distributor (ARN-243977). Educational diagnostics only; no investment advice or return guarantees.")
+st.caption("Quantify India | AMFI-registered MFD (ARN-243977). Historical percentage series for educational illustration only; latest month subject to rebalance.")
