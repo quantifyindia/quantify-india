@@ -59,66 +59,67 @@ Kotak Equity Arbitrage / Debt,Hybrid/Debt,20,8,0.25
 """
 
 
-def _to_ns_datetime(series: pd.Series) -> pd.Series:
-    dt = pd.to_datetime(series, errors="coerce")
-    if hasattr(dt, "dt"):
-        try:
-            dt = dt.dt.as_unit("ns")
-        except Exception:
-            dt = dt.astype("datetime64[ns]", errors="ignore")
-    return dt
-
-
-def _parse_date_series(raw_dates: pd.Series) -> pd.Series:
+def _parse_dates_safe(raw_dates: pd.Series) -> pd.Series:
     cleaned = raw_dates.fillna("").astype(str).str.strip().str.strip('"').str.strip("'")
-    parsed = pd.Series([pd.NaT] * len(cleaned), index=cleaned.index, dtype="object")
+    out = pd.Series([pd.NaT] * len(cleaned), index=cleaned.index, dtype="object")
 
     # 1. YYYY-MM or YYYY/MM
-    ym_mask = cleaned.str.fullmatch(r"\d{4}[-/]\d{1,2}")
-    if ym_mask.any():
-        parsed.loc[ym_mask] = pd.to_datetime(
-            cleaned.loc[ym_mask].str.replace("/", "-", regex=False) + "-01",
-            errors="coerce",
+    m_ym = cleaned.str.fullmatch(r"\d{4}[-/]\d{1,2}")
+    if m_ym.any():
+        out.loc[m_ym] = pd.to_datetime(
+            cleaned.loc[m_ym].str.replace("/", "-", regex=False) + "-01", errors="coerce"
         )
 
-    # 2. ISO YYYY-MM-DD
-    iso_mask = parsed.isna() & cleaned.str.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}")
-    if iso_mask.any():
-        parsed.loc[iso_mask] = pd.to_datetime(cleaned.loc[iso_mask], format="%Y-%m-%d", errors="coerce")
-
-    # 3. Excel 5-digit serial numbers
-    serial_mask = parsed.isna() & cleaned.str.fullmatch(r"\d{5}")
-    if serial_mask.any():
-        parsed.loc[serial_mask] = pd.to_datetime(
-            cleaned.loc[serial_mask].astype(int),
-            unit="D",
-            origin="1899-12-30",
-            errors="coerce",
+    # 2. Excel 5-digit serial numbers
+    m_ser = out.isna() & cleaned.str.fullmatch(r"\d{5}")
+    if m_ser.any():
+        out.loc[m_ser] = pd.to_datetime(
+            cleaned.loc[m_ser].astype(int), unit="D", origin="1899-12-30", errors="coerce"
         )
 
-    # 4. General / mixed formats (e.g. Jan-2021, 01-01-2021, 2021-01-01 00:00:00)
-    rem = parsed.isna() & cleaned.ne("")
-    if rem.any():
-        p_rem = pd.to_datetime(cleaned.loc[rem], format="mixed", errors="coerce")
-        still_na = p_rem.isna()
-        if still_na.any():
-            p_rem.loc[still_na] = pd.to_datetime(
-                cleaned.loc[rem][still_na], format="mixed", dayfirst=True, errors="coerce"
+    # 3. Standard formats (ISO, Jan-21, Jan 2021, 01/01/2021, etc.)
+    m_rem = out.isna() & cleaned.ne("")
+    if m_rem.any():
+        p1 = pd.to_datetime(cleaned.loc[m_rem], format="mixed", errors="coerce")
+        p_na = p1.isna()
+        if p_na.any():
+            p1.loc[p_na] = pd.to_datetime(
+                cleaned.loc[m_rem][p_na], format="mixed", dayfirst=True, errors="coerce"
             )
-        parsed.loc[rem] = p_rem
+        out.loc[m_rem] = p1
 
-    parsed_dt = _to_ns_datetime(parsed)
-    bad_year = parsed_dt.notna() & ((parsed_dt.dt.year < 1900) | (parsed_dt.dt.year > 2100))
-    if bad_year.any():
-        parsed_dt = parsed_dt.where(~bad_year, pd.NaT)
-
-    return parsed_dt
+    dt = pd.to_datetime(out, errors="coerce")
+    bad = dt.notna() & ((dt.dt.year < 1990) | (dt.dt.year > 2050))
+    if bad.any():
+        dt = dt.where(~bad, pd.NaT)
+    return dt
 
 
 @st.cache_data
 def load_track_record(path: str):
-    raw_df = pd.read_csv(path, dtype=str, encoding="utf-8-sig", sep=None, engine="python")
+    # Read raw text first so we can auto-skip blank/title rows above headers
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        raw_lines = f.readlines()
+
+    header_idx = 0
+    for i, line in enumerate(raw_lines[:15]):
+        low = line.lower()
+        if any(k in low for k in ["month", "date", "period"]) and any(
+            k in low for k in ["return", "ret", "pnl", "perf", "%"]
+        ):
+            header_idx = i
+            break
+
+    raw_df = pd.read_csv(
+        path,
+        dtype=str,
+        encoding="utf-8-sig",
+        sep=None,
+        engine="python",
+        skiprows=header_idx,
+    )
     raw_df.columns = [str(c).replace("\ufeff", "").strip() for c in raw_df.columns]
+    raw_df = raw_df.dropna(how="all")
 
     date_candidates = [
         c for c in raw_df.columns if any(k in c.lower() for k in ["month", "date", "period"])
@@ -130,8 +131,7 @@ def load_track_record(path: str):
     date_col = date_candidates[0] if date_candidates else raw_df.columns[0]
     ret_col = ret_candidates[0] if ret_candidates else raw_df.columns[min(1, len(raw_df.columns) - 1)]
 
-    parsed_dates = _parse_date_series(raw_df[date_col])
-
+    parsed_dates = _parse_dates_safe(raw_df[date_col])
     raw_rets = (
         raw_df[ret_col]
         .fillna("")
@@ -143,27 +143,22 @@ def load_track_record(path: str):
     )
     parsed_rets = pd.to_numeric(raw_rets, errors="coerce")
 
-    diag = pd.DataFrame({
-        "raw_date": raw_df[date_col],
-        "parsed_date": parsed_dates,
-        "raw_return": raw_df[ret_col],
-        "parsed_return": parsed_rets,
-    })
-
     out = pd.DataFrame({"Month": parsed_dates, "Return": parsed_rets}).dropna()
-    out["Month"] = _to_ns_datetime(out["Month"].dt.strftime("%Y-%m-01"))
     out = out.sort_values("Month").reset_index(drop=True)
+
+    # Normalize to YYYY-MM-01 strings for safe cross-version plotting
+    out["MonthStr"] = out["Month"].dt.strftime("%Y-%m-01")
+    out["Year"] = out["Month"].dt.year
 
     if not out.empty and out["Return"].abs().max() > 1.0:
         out["Return"] = out["Return"] / 100.0
 
     health = {
+        "header_row_detected": header_idx,
+        "columns": list(raw_df.columns),
         "raw_rows": len(raw_df),
         "valid_rows": len(out),
-        "dropped_rows": int(diag["parsed_date"].isna().sum() + diag["parsed_return"].isna().sum()),
-        "duplicate_months": int(out["Month"].duplicated().sum()),
-        "columns": list(raw_df.columns),
-        "sample_dropped": diag[diag["parsed_date"].isna() | diag["parsed_return"].isna()].head(10),
+        "first_10_raw_lines": [l.rstrip("\r\n") for l in raw_lines[:10]],
     }
     return out, health
 
@@ -342,21 +337,10 @@ with tab2:
         st.error(f"Could not load `{RETURNS_FILE}` from the repository: {exc}")
         st.stop()
 
-    with st.expander("CSV Load Diagnostics"):
-        st.write(
-            {
-                "columns": health["columns"],
-                "raw_rows": health["raw_rows"],
-                "valid_rows": health["valid_rows"],
-                "dropped_rows": health["dropped_rows"],
-                "duplicate_months": health["duplicate_months"],
-            }
-        )
-        if not health["sample_dropped"].empty:
-            st.dataframe(health["sample_dropped"], use_container_width=True, hide_index=True)
-
     if perf_df.empty:
         st.error(f"`{RETURNS_FILE}` loaded with 0 valid rows.")
+        st.write("**Debug Info (paste this if it still fails):**")
+        st.json(health)
         st.stop()
 
     perf_df["Equity"] = (1.0 + perf_df["Return"]).cumprod()
@@ -396,12 +380,10 @@ with tab2:
             unsafe_allow_html=True,
         )
 
-    x_dates = perf_df["Month"].dt.strftime("%Y-%m-%d")
-
     fig_eq = go.Figure()
     fig_eq.add_trace(
         go.Scatter(
-            x=x_dates,
+            x=perf_df["MonthStr"],
             y=perf_df["Equity"],
             mode="lines",
             name="Indexed Growth (1.0 = Start)",
@@ -421,7 +403,7 @@ with tab2:
     fig_dd = go.Figure()
     fig_dd.add_trace(
         go.Scatter(
-            x=x_dates,
+            x=perf_df["MonthStr"],
             y=perf_df["Drawdown_Pct"],
             fill="tozeroy",
             name="Drawdown %",
@@ -438,7 +420,6 @@ with tab2:
     )
     st.plotly_chart(fig_dd, use_container_width=True)
 
-    perf_df["Year"] = perf_df["Month"].dt.year
     annual_tbl = (
         perf_df.groupby("Year")["Return"]
         .apply(lambda s: round(((1.0 + s).prod() - 1.0) * 100.0, 2))
